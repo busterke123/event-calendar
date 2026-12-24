@@ -7,7 +7,9 @@
 - Any event link not seen before counts as a newly announced event.
 - New events are added to state/data.json, docs/index.html (served by GitHub Pages) is
   rebuilt from template.html, and one ntfy notification is sent. No new events -> no notification.
-- An event page that cannot be loaded is retried next run instead of being marked as seen.
+- An event page that cannot be loaded or read is retried next run instead of being marked as seen, and
+  an unexpected error at one club does not stop the others.
+- Runs when state/garage.json is pushed; the scheduled runs are backups that skip if this week is done.
 - The first time a club is checked, its current events are stored silently (baseline).
 """
 from __future__ import annotations
@@ -55,7 +57,8 @@ GARAGE_MAX_AGE_DAYS = 10
 GARAGE_RA_VENUE = "236311"
 RA_GRAPHQL = "https://ra.co/graphql"
 
-FAILURE_ALERT_AFTER = 3  # consecutive failed weeks before a "scraper broken" alert
+FAILURE_ALERT_AFTER = 3  # consecutive failed weeks (per club or event page) before a "check needed" alert
+WEEK_START = (2, 16)  # the weekly check counts from Wednesday 16:00 UTC (weekday, hour)
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -253,7 +256,8 @@ def event_details(url: str, club: dict, today: dt.date) -> dict:
     info["lineup"] = meta(soup, "og:description", "description")
     info["names"] = lineup_from_heading(soup)
     for t in soup(["script", "style", "noscript"]):
-        if t.get("type") != "application/ld+json":
+        # A tag nested in one already removed (e.g. <style> inside <noscript>) is gone too: skip it.
+        if not t.decomposed and t.get("type") != "application/ld+json":
             t.decompose()
     text = soup.get_text(" ", strip=True)
     d = find_date(soup, (info["title"] + " " + text)[:20000], today)
@@ -430,70 +434,112 @@ def render_page(data: dict) -> str:
 
 
 # ---------------------------------------------------------------- main
+def week_done(last_run: str | None, now: dt.datetime) -> bool:
+    """True if a check already completed since the latest Wednesday 16:00 UTC."""
+    if not last_run:
+        return False
+    weekday, hour = WEEK_START
+    start = now.replace(hour=hour, minute=0, second=0, microsecond=0) - dt.timedelta(days=(now.weekday() - weekday) % 7)
+    if start > now:
+        start -= dt.timedelta(days=7)
+    return dt.datetime.fromisoformat(last_run) >= start
+
+
+def read_event(url: str, club: dict, today: dt.date) -> dict:
+    """event_details(), but a page that breaks the parser is retried next run instead of stopping this one."""
+    try:
+        return event_details(url, club, today)
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! could not read {url}: {type(e).__name__}: {e}", file=sys.stderr)
+        return {"url": url, "error": "retry", "reason": f"{type(e).__name__}: {e}"}
+
+
+def check_club(club: dict, today: dt.date, seen: dict, data: dict, pages: dict) -> tuple[int, list, list, list]:
+    """Check one club. Returns (number listed, new events, baseline events, pages that keep failing).
+    Changes `seen` and `pages` only at the end, so a crash halfway leaves the club to be redone next run."""
+    cid = club["id"]
+    if club.get("custom"):
+        garage = {e["date"]: e for e in garage_events(club, today)}  # keyed by date
+        links = list(garage)
+    else:
+        links = event_links(club)
+    if not links:
+        raise RuntimeError("no events found (layout changed?)")
+
+    new, baseline = [], []
+    first = cid not in seen
+    known = set(seen.get(cid, []))
+    fresh = [u for u in links if u not in known]
+    retry: dict[str, str] = {}  # event pages that failed: not marked seen, tried again next run
+    print(f"{club['name']}: first run, {len(links)} listed (no notification)" if first
+          else f"{club['name']}: {len(links)} listed, {len(fresh)} new")
+    for u in fresh:
+        ev = garage[u] if club.get("custom") else read_event(u, club, today)
+        if ev.get("error"):
+            if ev["error"] == "retry":
+                retry[u] = ev.get("reason", "could not load")
+            continue
+        if first:
+            if ev["date"] and ev["date"] >= today.isoformat():
+                print(f"  = {ev['title']} ({ev['date']})")
+                baseline.append(ev)
+            continue
+        if ev["date"] and ev["date"] < today.isoformat():
+            print(f"  - skipped (in the past): {ev['title']}")
+            continue
+        old = find_existing(data, ev)
+        if old:
+            why = "already listed" if old["url"] == ev["url"] else "renamed page, updated"
+            print(f"  ~ {why}: {old['title']} -> {ev['title']}")
+            old.update(title=ev["title"], url=ev["url"])
+            continue
+        print(f"  + {ev['title']} ({ev['date']}) lineup: {ev.get('names') or ev.get('lineup') or '-'}")
+        new.append(ev)
+
+    # Count failed weeks per event page; forget pages that work again or are no longer listed.
+    counts = {u: pages.get(u, {}).get("failures", 0) + 1 for u in retry}
+    for u in [u for u, p in pages.items() if p.get("club") == cid and u not in retry]:
+        del pages[u]
+    for u, n in counts.items():
+        pages[u] = {"club": cid, "failures": n, "last_error": retry[u][:300]}
+    seen[cid] = sorted((known | set(links)) - set(retry))
+    return len(links), new, baseline, [u for u, n in counts.items() if n == FAILURE_ALERT_AFTER]
+
+
 def main() -> int:
     today = dt.date.today()
-    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    now = now_dt.isoformat(timespec="seconds")
     seen: dict = load(SEEN_FILE, {})
     data: dict = load(DATA_FILE, {"updated": "", "weeks": []})
     health: dict = load(HEALTH_FILE, {})
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and week_done(health.get("last_run"), now_dt):
+        # A second check could also move this week's events out of "New" on the page.
+        print(f"Already checked this week ({health['last_run']}); nothing to do.")
+        return 0
     health.setdefault("clubs", {})
+    pages: dict = health.setdefault("pages", {})
     new_events: list[dict] = []
     baseline_events: list[dict] = []
     alerts: list[str] = []
+    bad_pages: list[str] = []
 
     for club in CLUBS:
-        cid = club["id"]
-        h = health["clubs"].setdefault(cid, {"failures": 0})
+        h = health["clubs"].setdefault(club["id"], {"failures": 0})
         try:
-            if club.get("custom"):
-                garage = {e["date"]: e for e in garage_events(club, today)}  # keyed by date
-                links = list(garage)
-            else:
-                links = event_links(club)
-            if not links:
-                raise RuntimeError("no events found (layout changed?)")
+            count, new, baseline, bad = check_club(club, today, seen, data, pages)
         except Exception as e:  # noqa: BLE001
             h["failures"] += 1
-            h["last_error"] = str(e)[:300]
-            print(f"{club['name']}: FAILED ({h['failures']}x): {e}", file=sys.stderr)
+            h["last_error"] = f"{type(e).__name__}: {e}"[:300]
+            print(f"{club['name']}: FAILED ({h['failures']}x): {type(e).__name__}: {e}", file=sys.stderr)
             if h["failures"] == FAILURE_ALERT_AFTER:
                 alerts.append(club["name"])
             continue
-
-        h.update(failures=0, last_ok=now, last_count=len(links))
+        h.update(failures=0, last_ok=now, last_count=count)
         h.pop("last_error", None)
-        known = set(seen.get(cid, []))
-        fresh = [u for u in links if u not in known]
-        retry: set[str] = set()  # event pages that failed to load: not marked seen, tried again next run
-        if cid not in seen:
-            print(f"{club['name']}: first run, {len(links)} listed (no notification)")
-            for u in links:
-                ev = garage[u] if club.get("custom") else event_details(u, club, today)
-                if ev.get("error") == "retry":
-                    retry.add(u)
-                elif not ev.get("error") and ev["date"] and ev["date"] >= today.isoformat():
-                    print(f"  = {ev['title']} ({ev['date']})")
-                    baseline_events.append(ev)
-        else:
-            print(f"{club['name']}: {len(links)} listed, {len(fresh)} new")
-            for u in fresh:
-                ev = garage[u] if club.get("custom") else event_details(u, club, today)
-                if ev.get("error"):
-                    if ev["error"] == "retry":
-                        retry.add(u)
-                    continue
-                if ev["date"] and ev["date"] < today.isoformat():
-                    print(f"  - skipped (in the past): {ev['title']}")
-                    continue
-                old = find_existing(data, ev)
-                if old:
-                    why = "already listed" if old["url"] == ev["url"] else "renamed page, updated"
-                    print(f"  ~ {why}: {old['title']} -> {ev['title']}")
-                    old.update(title=ev["title"], url=ev["url"])
-                    continue
-                print(f"  + {ev['title']} ({ev['date']}) lineup: {ev.get('names') or ev.get('lineup') or '-'}")
-                new_events.append(ev)
-        seen[cid] = sorted((known | set(links)) - retry)
+        new_events += new
+        baseline_events += baseline
+        bad_pages += bad
 
     if baseline_events:
         baseline_events.sort(key=lambda e: (e["date"] or "9999", e["club"]))
@@ -520,6 +566,10 @@ def main() -> int:
         ok &= notify(f"Could not read {', '.join(alerts)} for {FAILURE_ALERT_AFTER} weeks in a row. "
                      "The site may have changed; the scraper needs a look.",
                      "Event Calendar: check needed", tags="warning")
+    if bad_pages and os.environ.get("ALERT_ON_FAILURE", "1") != "0":
+        ok &= notify(f"Could not read this event page for {FAILURE_ALERT_AFTER} weeks in a row, so it is missing "
+                     f"from the calendar: {', '.join(bad_pages)}", "Event Calendar: check needed",
+                     click=bad_pages[0], tags="warning")
     return 0 if ok else 1
 
 
